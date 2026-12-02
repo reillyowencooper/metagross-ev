@@ -44,6 +44,7 @@ import sys
 
 THIN = 20   # counted games below which a matchup is worth flagging
 Z = 1.96    # normal quantile for a 95% interval
+OTHER = "other"  # the bucket for every deck the caller did not list
 
 # Each entry turns a raw record into the two sides of a Beta posterior.
 TIE_MODES = {
@@ -178,6 +179,28 @@ def win_rate(matchups: dict, deck: str, opponent: str, k: float,
     return wr, variance, n
 
 
+def pool_other(matchups: dict, listed: set) -> dict:
+    """Give "other" the pooled record of every deck the caller did not list.
+
+    Other stands for the rest of the field, so each deck's record against it
+    sums its games against every unlisted deck plus Trainer Hill's own other
+    bucket. The bucket alone holds a few rogue lists that lose most of their
+    games, and that record would lift every listed deck above 50%. With every
+    deck listed, the pool is the bucket alone.
+    """
+    decks = {d for pair in matchups for d in pair}
+    rest = {d for d in decks if d not in listed} | {OTHER}
+    out = dict(matchups)
+    for deck in decks - {OTHER}:
+        w = l = t = 0
+        for opponent in rest - {deck}:
+            mw, ml, mt = matchups.get((deck, opponent), (0, 0, 0))
+            w, l, t = w + mw, l + ml, t + mt
+        out[(deck, OTHER)] = (w, l, t)
+        out[(OTHER, deck)] = (l, w, t)
+    return out
+
+
 def expected_win_rates(matchups: dict, shares: dict, k: float,
                        include_mirror: bool = True,
                        mode: str = "ignore",
@@ -186,6 +209,8 @@ def expected_win_rates(matchups: dict, shares: dict, k: float,
     total = sum(shares.values())
     if total <= 0:
         sys.exit("Total meta share is zero -- nothing to weight against.")
+    if OTHER in shares:
+        matchups = pool_other(matchups, set(shares))
 
     results = []
     for deck in shares:

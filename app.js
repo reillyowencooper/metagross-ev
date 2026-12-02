@@ -44,6 +44,7 @@ const state = {
 
 const THIN = 20;          // games below which a matchup is flagged thin
 const CUSTOM = '__custom';  // reserved slug for the hand-entered deck
+const OTHER = 'other';      // the bucket for every deck the user did not list
 
 /* How much testing stands behind a hand-entered win rate, as a game count. The
    same regression applies to an estimate as to a record, so a deck cannot climb
@@ -206,12 +207,36 @@ function counts(aSlug, bSlug) {
     if (c && aSlug === CUSTOM) return pseudoCounts(customRate(bSlug), c.evidence);
     if (c && bSlug === CUSTOM) return pseudoCounts(100 - customRate(aSlug), c.evidence);
 
+    if (aSlug !== bSlug && bSlug === OTHER) return restCounts(aSlug);
+    if (aSlug !== bSlug && aSlug === OTHER) {
+        const r = restCounts(bSlug);
+        return r && { w: r.l, l: r.w, t: r.t, estimated: false };
+    }
+
     const a = state.bySlug.get(aSlug);
     const b = state.bySlug.get(bSlug);
     if (!a || !b || a.index === undefined || b.index === undefined) return null;
     const m = state.grid[a.index][b.index];
     return m ? { w: m.wins, l: m.losses, t: m.ties, estimated: false }
              : { w: 0, l: 0, t: 0, estimated: false };
+}
+
+/* Other stands for every deck the user did not list, so its record is the
+   pooled record against all of them plus Trainer Hill's own other bucket. The
+   bucket alone holds a few rogue lists that lose most of their games. With a
+   short list, Other takes a large share, and that record would lift every
+   listed deck above 50%. With every deck listed, the pool is the bucket alone. */
+function restCounts(slug) {
+    const deck = state.bySlug.get(slug);
+    if (!deck || deck.index === undefined) return null;
+    const listed = new Set(state.selected);
+    let w = 0, l = 0, t = 0;
+    for (const d of state.decks) {
+        if (d.slug === slug || (d.slug !== OTHER && listed.has(d.slug))) continue;
+        const m = state.grid[deck.index][d.index];
+        if (m) { w += m.wins; l += m.losses; t += m.ties; }
+    }
+    return { w, l, t, estimated: false };
 }
 
 /* The user can type over any matchup. The number they type is the number the

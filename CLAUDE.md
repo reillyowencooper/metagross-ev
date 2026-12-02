@@ -89,6 +89,11 @@ it as `usage=N`. Matchups always come from Trainer Hill.
 - `other` is a bucket, not a deck. The presets put it in the field so the shares
   describe a whole meta, give it whatever share the listed decks leave over, and
   hold it out of the ranking.
+- Other stands for every deck the user did not list. `restCounts()` in
+  `app.js` and `pool_other()` in the CLI give it the pooled record of each deck
+  against all unlisted decks plus the `other` bucket. The bucket alone holds a
+  few rogue lists at about 40%, and with a short list it lifted every listed
+  deck. With every deck listed, the pool is the bucket alone.
 - A few sprite URLs return 404. This is known and accepted.
 
 ## The math

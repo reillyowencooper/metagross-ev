@@ -26,6 +26,9 @@ Other whatever share the listed decks leave over. **All 130** selects every deck
 instead. Every deck at its observed share already totals 100%, so that view is
 the whole meta with nothing left over.
 
+Other plays like the decks it stands for. Its record against each deck pools
+that deck's games against every deck you did not list.
+
 Expect the full-meta ranking to put small-sample decks near the top. A deck with
 200 games can look strong on very little evidence. This is what the intervals
 and the thin labels are for: read them before you believe a rank.

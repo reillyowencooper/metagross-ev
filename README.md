@@ -104,19 +104,21 @@ is `(0.4 x 45 + 0.6 x 55) / 1.0 = 51%`.
 Most matchups have very few games. Across all 130 decks, the median matchup has
 only two decisive games. A 3-0 record tells you almost nothing.
 
-The page therefore pulls each matchup toward 50%. The prior is worth `k`
-pseudo games, split evenly:
+The page therefore pulls each matchup toward the value that the two decks'
+ratings predict. Each deck gets a rating from all of its games, so a deck that
+beats the field is expected to beat a deck it has not met. The prior is worth
+`k` pseudo games:
 
 ```
-adjusted win rate = (wins + k/2) / (wins + losses + k)
+adjusted win rate = (wins + k * m) / (wins + losses + k)
 ```
 
-The default is `k = 20`. A 3-0 record then reads as 56%. A 60-40 record over 100
-games hardly moves. Set `k` to 0 in **Settings** to see the raw Trainer Hill
-numbers.
+Here `m` is the ratings' prediction. The default is `k = 20`. Between two evenly
+rated decks, a 3-0 record reads as 56%. A 60-40 record over 100 games hardly
+moves. Set `k` to 0 in **Settings** to see the raw Trainer Hill numbers.
 
 This also solves the empty matchups. Two thirds of all deck pairs have no
-recorded games. With no evidence, they sit at exactly 50%.
+recorded games. With no evidence, they sit at the ratings' prediction.
 
 The page marks a matchup as **thin** below 20 counted games. Treat a thin
 matchup as a hint, not as a measurement.

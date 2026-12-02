@@ -33,6 +33,7 @@ const state = {
     face: { w: 0, l: 0, t: 0 },
     faceSource: 'field',
     tieRate: 0,           // share of games tied, from the snapshot
+    ratings: [],          // deck strength on the logit scale, by deck index
     k: 20,                // regression strength, in pseudo games
     tieMode: 'ignore',    // how a tie counts: ignore | losses | half
     includeMirror: true,
@@ -45,6 +46,8 @@ const state = {
 const THIN = 20;          // games below which a matchup is flagged thin
 const CUSTOM = '__custom';  // reserved slug for the hand-entered deck
 const OTHER = 'other';      // the bucket for every deck the user did not list
+const RATING_WEIGHT = 40;   // pseudo games at 50% that hold a rating near average
+const TIE_WEIGHT = 50;      // pseudo games at the overall tie rate, per pairing
 
 /* How much testing stands behind a hand-entered win rate, as a game count. The
    same regression applies to an estimate as to a record, so a deck cannot climb
@@ -65,24 +68,29 @@ const Z = 1.96;           // normal quantile for a 95% interval
    often works out as a loss for whoever needed the win. The snapshot stores
    wins, losses and ties separately, so all three readings are available here. */
 const TIE_MODES = {
+    /* Each rule splits a record into a success side and a failure side. The
+       prior mean comes from the ratings: m is the chance to win a decisive
+       game, and tie is the pairing's tie rate. */
     ignore: {
         label: 'Ignore ties',
         formula: 'W / (W + L)',
-        // Prior of k pseudo games, split evenly, added to each side.
-        alpha: (w, l, t, k) => w + k / 2,
-        beta: (w, l, t, k) => l + k / 2,
+        success: (w, l, t) => w,
+        failure: (w, l, t) => l,
+        prior: (m, tie) => m,
     },
     losses: {
         label: 'Ties count as losses',
         formula: 'W / (W + L + T)',
-        alpha: (w, l, t, k) => w + k / 2,
-        beta: (w, l, t, k) => l + t + k / 2,
+        success: (w, l, t) => w,
+        failure: (w, l, t) => l + t,
+        prior: (m, tie) => (1 - tie) * m,
     },
     half: {
         label: 'Ties count as half a win',
         formula: '(W + T/2) / (W + L + T)',
-        alpha: (w, l, t, k) => w + t / 2 + k / 2,
-        beta: (w, l, t, k) => l + t / 2 + k / 2,
+        success: (w, l, t) => w + t / 2,
+        failure: (w, l, t) => l + t / 2,
+        prior: (m, tie) => (1 - tie) * m + tie / 2,
     },
 };
 
@@ -117,6 +125,7 @@ async function load() {
     }
 
     state.tieRate = snapshotTieRate();
+    state.ratings = fitRatings();
     describeSnapshot();
     el('preset-all').textContent = `All ${data.decks.length}`;
     /* Name the two most-played decks in the placeholder, so the hint cannot go
@@ -176,13 +185,13 @@ function describeSnapshot() {
 
 /* ---------- matchup math ---------- */
 
-/* One matchup, read through the current tie rule and regressed toward 50%.
+/* One matchup, read through a tie rule and regressed toward the ratings.
 
-   The regression is a Beta(k/2, k/2) prior: k pseudo games split evenly. Its
-   posterior mean is the win rate, and its posterior variance is where the
-   interval further down comes from, so the two always tell the same story.
-   A pair with no games lands on exactly 50% with a wide interval, which is
-   also how a missing matchup is handled. */
+   The regression is a Beta prior worth k pseudo games, centered on what the
+   two decks' ratings predict. Its posterior mean is the win rate, and its
+   posterior variance is where the interval further down comes from, so the
+   two always tell the same story. A pair with no games lands on the ratings'
+   prediction with a wide interval. */
 /* The win rate the user typed for the custom deck against one opponent.
    Anything they left alone is an even matchup. */
 function customRate(slug) {
@@ -239,6 +248,79 @@ function restCounts(slug) {
     return { w, l, t, estimated: false };
 }
 
+/* Deck strength, fit to every decisive game as a Bradley-Terry model: deck i
+   beats deck j with chance 1 / (1 + exp(r_j - r_i)). Each deck also plays
+   RATING_WEIGHT pseudo games at 50% against an average deck, so a deck with a
+   handful of games stays near average. Newton steps, one deck at a time. */
+function fitRatings() {
+    const n = state.decks.length;
+    const r = new Array(n).fill(0);
+    const pairs = state.data.matchups.filter(([i, j, w, l]) => i !== j && w + l > 0);
+    for (let iter = 0; iter < 500; iter++) {
+        const grad = new Array(n).fill(0);
+        const hess = new Array(n).fill(0);
+        for (const [i, j, w, l] of pairs) {
+            const p = 1 / (1 + Math.exp(r[j] - r[i]));
+            const g = w - (w + l) * p;
+            const h = (w + l) * p * (1 - p);
+            grad[i] += g; grad[j] -= g;
+            hess[i] += h; hess[j] += h;
+        }
+        let step = 0;
+        for (let d = 0; d < n; d++) {
+            const p = 1 / (1 + Math.exp(-r[d]));
+            const s = (grad[d] + RATING_WEIGHT * (0.5 - p))
+                    / (hess[d] + RATING_WEIGHT * p * (1 - p));
+            r[d] += s;
+            step = Math.max(step, Math.abs(s));
+        }
+        if (step < 1e-10) break;
+    }
+    return r;
+}
+
+/* The ratings' chance that a wins a decisive game against b. This is where
+   the regression pulls a thin matchup, in place of a flat 50%. A hand-entered
+   deck has no rating, so its prior is even. Other's prior is the mean over
+   the decks it pools, weighted by games, like its record. */
+function priorMean(aSlug, bSlug) {
+    if (aSlug === bSlug || aSlug === CUSTOM || bSlug === CUSTOM) return 0.5;
+    if (bSlug === OTHER) return poolMean(aSlug);
+    if (aSlug === OTHER) return 1 - poolMean(bSlug);
+    const a = state.bySlug.get(aSlug);
+    const b = state.bySlug.get(bSlug);
+    if (!a || !b || a.index === undefined || b.index === undefined) return 0.5;
+    return 1 / (1 + Math.exp(state.ratings[b.index] - state.ratings[a.index]));
+}
+
+function poolMean(slug) {
+    const deck = state.bySlug.get(slug);
+    if (!deck || deck.index === undefined) return 0.5;
+    const listed = new Set(state.selected);
+    let sum = 0, games = 0;
+    for (const d of state.decks) {
+        if (d.slug === slug || (d.slug !== OTHER && listed.has(d.slug))) continue;
+        const m = state.grid[deck.index][d.index];
+        const n = m ? m.wins + m.losses : 0;
+        if (!n) continue;
+        sum += n / (1 + Math.exp(state.ratings[d.index] - state.ratings[deck.index]));
+        games += n;
+    }
+    return games ? sum / games : 0.5;
+}
+
+/* The share of this pairing's games that end in a tie. Decks tie at very
+   different rates, and mirrors tie less often than other pairs, so one rate
+   for all would misplace players in Swiss. TIE_WEIGHT pseudo games at the
+   overall rate steady a thin pairing. A hand-entered deck has no record, so
+   it ties at the overall rate. */
+function pairTieRate(aSlug, bSlug) {
+    if (aSlug === CUSTOM || bSlug === CUSTOM) return state.tieRate;
+    const c = counts(aSlug, bSlug);
+    if (!c) return state.tieRate;
+    return (c.t + TIE_WEIGHT * state.tieRate) / (c.w + c.l + c.t + TIE_WEIGHT);
+}
+
 /* The user can type over any matchup. The number they type is the number the
    page uses, with no regression on top: they state the true rate rather than
    report a record. The interval does not move either, because asserting a
@@ -263,7 +345,7 @@ function dropOverrides(slug) {
     }
 }
 
-function matchup(aSlug, bSlug) {
+function matchup(aSlug, bSlug, tieMode = state.tieMode) {
     /* A mirror is exactly 50% by symmetry, whatever the record says, and it
        carries no uncertainty about that. Trainer Hill's own mirror rows are
        already even, so this only matters for a hand-entered deck, where a
@@ -273,7 +355,7 @@ function matchup(aSlug, bSlug) {
         return {
             wr: 50, fromData: 50, overridden: false,
             raw: 50, variance: 0, mirror: true,
-            n: c0 ? c0.w + c0.l + (state.tieMode === 'ignore' ? 0 : c0.t) : 0,
+            n: c0 ? c0.w + c0.l + (tieMode === 'ignore' ? 0 : c0.t) : 0,
             estimated: false,
             record: c0 ? `${c0.w}–${c0.l}–${c0.t}` : null,
         };
@@ -281,14 +363,15 @@ function matchup(aSlug, bSlug) {
 
     const c = counts(aSlug, bSlug);
     const { w, l, t, estimated } = c || { w: 0, l: 0, t: 0, estimated: false };
-    const mode = TIE_MODES[state.tieMode];
+    const mode = TIE_MODES[tieMode];
+    const mean = mode.prior(priorMean(aSlug, bSlug), pairTieRate(aSlug, bSlug));
 
-    const alpha = mode.alpha(w, l, t, state.k);
-    const beta = mode.beta(w, l, t, state.k);
+    const alpha = mode.success(w, l, t) + state.k * mean;
+    const beta = mode.failure(w, l, t) + state.k * (1 - mean);
     const total = alpha + beta;
 
-    // Games the current tie rule actually counts.
-    const n = state.tieMode === 'ignore' ? w + l : w + l + t;
+    // Games the tie rule actually counts.
+    const n = tieMode === 'ignore' ? w + l : w + l + t;
 
     // Beta(0, 0) is improper, which only happens at k = 0 with no games. Fall
     // back to the variance of a flat prior rather than report a false zero.
@@ -296,10 +379,10 @@ function matchup(aSlug, bSlug) {
         ? (alpha * beta) / (total * total * (total + 1))
         : 1 / 12;
 
-    const rawA = mode.alpha(w, l, t, 0);
-    const rawB = mode.beta(w, l, t, 0);
+    const rawA = mode.success(w, l, t);
+    const rawB = mode.failure(w, l, t);
 
-    const fromData = total > 0 ? (alpha / total) * 100 : 50;
+    const fromData = total > 0 ? (alpha / total) * 100 : mean * 100;
     const set = overrideOf(aSlug, bSlug);
 
     return {
@@ -1029,7 +1112,7 @@ function cellTooltip(rowSlug, colSlug) {
     return `${head}
         <span class="tt-num">${fmtPct(m.wr)} after regression</span><br>
         <span class="tt-num">${m.raw === null
-            ? "No games yet, so it sits at 50%."
+            ? "No games yet, so it rests on the two decks' ratings."
             : `${fmtPct(m.raw)} raw · ${m.record} (W–L–T)`}</span>
         ${m.n && m.n < THIN ? `<br><span class="tt-num">Only ${m.n} games behind this one, so it's thin.</span>` : ''}${hint}`;
 }
@@ -1064,14 +1147,19 @@ function faceEvent() {
 /* Run the field through the given number of Swiss rounds with no randomness.
    Each point group plays its own mix, so every deck in it wins against that
    mix at its expected win rate. Mirrors always count here: pairings do not
-   care about the setting that drops them from the ranking. */
+   care about the setting that drops them from the ranking.
+
+   A game ends in a tie at the pairing's own tie rate. Otherwise it is
+   decisive, and the win rate that leaves ties out decides it, whatever tie
+   rule the ranking uses. A rule that already counts ties would count them
+   twice here, and wins would stop balancing losses. */
 function simulateSwiss(rounds, { rows, total }) {
     if (!rows.length || total <= 0) return null;
     const slugs = rows.map((r) => r.slug);
     const n = slugs.length;
     const start = rows.map((r) => r.share / total);
-    const tie = state.tieRate;
-    const p = slugs.map((a) => slugs.map((b) => matchup(a, b).wr / 100));
+    const p = slugs.map((a) => slugs.map((b) => matchup(a, b, 'ignore').wr / 100));
+    const tie = slugs.map((a) => slugs.map((b) => pairTieRate(a, b)));
 
     let groups = new Map([[0, start.slice()]]);
     for (let round = 0; round < rounds; round++) {
@@ -1086,12 +1174,16 @@ function simulateSwiss(rounds, { rows, total }) {
             if (size <= 0) continue;
             for (let i = 0; i < n; i++) {
                 if (mass[i] <= 0) continue;
-                let wr = 0;
-                for (let j = 0; j < n; j++) wr += mass[j] * p[i][j];
-                const win = (1 - tie) * (wr / size);
+                let win = 0, draw = 0;
+                for (let j = 0; j < n; j++) {
+                    win += mass[j] * (1 - tie[i][j]) * p[i][j];
+                    draw += mass[j] * tie[i][j];
+                }
+                win /= size;
+                draw /= size;
                 add(pts + 3, i, mass[i] * win);
-                add(pts + 1, i, mass[i] * tie);
-                add(pts, i, mass[i] * (1 - tie - win));
+                add(pts + 1, i, mass[i] * draw);
+                add(pts, i, mass[i] * (1 - draw - win));
             }
         }
         groups = next;
@@ -1196,7 +1288,7 @@ function renderFace() {
             : `Nobody at ${escapeHtml(event.city)} sat down for this round on these points.`;
     } else {
         summary += `The model puts ${fmtPct(face.reach * 100, face.reach < 0.01 ? 2 : 1)} of all players here. `
-                 + `It assumes a ${fmtPct(state.tieRate * 100)} tie rate, as in the matchup data.`;
+                 + `Each pairing ties at its own rate from the matchup data, ${fmtPct(state.tieRate * 100)} overall.`;
     }
     const thin = major && face.players > 0 && face.players < FACE_THIN;
     if (thin) summary += ` <span class="thin-flag">thin</span> At this size one player moves a deck by ${fmtPct(100 / face.players)}.`;
@@ -1409,7 +1501,7 @@ function render() {
     el('shrink-label').textContent = state.k === 0 ? '· off' : `· k = ${state.k}`;
     el('shrink-hint').textContent = state.k === 0
         ? 'No regression, so a 3–0 matchup reads as 100%.'
-        : `A 3–0 reads as ${fmtPct(((3 + state.k / 2) / (3 + state.k)) * 100)} at this setting. ` +
+        : `Between two evenly rated decks, a 3–0 reads as ${fmtPct(((3 + state.k / 2) / (3 + state.k)) * 100)} at this setting. ` +
           `Over 100 games, a 60–40 comes out at ${fmtPct(((60 + state.k / 2) / (100 + state.k)) * 100)}.`;
     el('tie-hint').textContent = `Win rate = ${TIE_MODES[state.tieMode].formula}.`;
     el('settings-summary').textContent =

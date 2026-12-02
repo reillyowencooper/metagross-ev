@@ -222,7 +222,7 @@
                     <small id="tie-hint"></small>
                 </label>
                 <label class="field field-slider">
-                    <span>Regression to 50% <em id="shrink-label"></em></span>
+                    <span>Regression strength <em id="shrink-label"></em></span>
                     <input type="range" id="shrink" min="0" max="60" step="2" value="20">
                     <small id="shrink-hint"></small>
                 </label>
@@ -284,14 +284,17 @@
             depending on which you pick, so choose based on the event you're getting ready for.
         </p>
         <p>
-            A 3–0 matchup won't show up as 100%, because I pull every matchup toward even before
-            using it. Most of what Trainer Hill has is thin. Across all 130 decks the median pairing
-            has two decisive games in it. So each matchup gets a prior worth <em>k</em> pseudo-games:
-            <code>(W + k/2) / (W + L + k)</code>. That 3–0 reads as 56% once <em>k</em> is 20, which
-            is the default. A 60–40 built on 100 games moves by less than a point. Set <em>k</em> to
-            0 in Settings and you'll see Trainer Hill's raw numbers. The same prior covers the pairs
-            with no games at all, and two thirds of all deck pairs have never played each other. With
-            nothing to go on they sit at 50%.
+            A 3–0 matchup won't show up as 100%, because I pull every matchup toward an expected
+            value before using it. Most of what Trainer Hill has is thin. Across all 130 decks the
+            median pairing has two decisive games in it. So each matchup gets a prior worth <em>k</em>
+            pseudo-games: <code>(W + k·m) / (W + L + k)</code>. Here <em>m</em> is what the two decks'
+            overall records predict. I fit a rating to every deck from all its games, so a deck that
+            beats the field is expected to beat a deck it has not met yet. Between two evenly rated
+            decks, that 3–0 reads as 56% once <em>k</em> is 20, which is the default. A 60–40 built on
+            100 games moves by less than a point. Set <em>k</em> to 0 in Settings and you'll see
+            Trainer Hill's raw numbers. The same prior covers the pairs with no games at all, and two
+            thirds of all deck pairs have never played each other. With nothing to go on they sit
+            at the ratings' prediction.
         </p>
         <p>
             That prior is a Beta distribution, so every matchup carries a variance next to its mean.

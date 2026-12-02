@@ -10,9 +10,11 @@ result you get here matches what the page shows for the same inputs.
   2. For each deck: expected WR = sum over opponents of
      share[opponent] * WR(deck vs opponent), divided by the total share
      entered, so the answer reads as a win rate against that field.
-  3. Regress each matchup toward 50% by a prior worth k pseudo decisive games:
-     (wins + k/2) / (wins + losses + k). Most pairings are thin, and this also
-     puts pairings with no recorded games at exactly 50%.
+  3. Regress each matchup by a prior worth k pseudo games, centered on what
+     the two decks' ratings predict: (wins + k*m) / (wins + losses + k). The
+     ratings come from a Bradley-Terry fit to every decisive game. Most
+     pairings are thin, and this also gives a pairing with no recorded games
+     the ratings' prediction.
 
 Win rate ignores ties throughout: wins / (wins + losses).
 
@@ -45,28 +47,119 @@ import sys
 THIN = 20   # counted games below which a matchup is worth flagging
 Z = 1.96    # normal quantile for a 95% interval
 OTHER = "other"  # the bucket for every deck the caller did not list
+RATING_WEIGHT = 40  # pseudo games at 50% that hold a rating near average
+TIE_WEIGHT = 50     # pseudo games at the overall tie rate, per pairing
 
-# Each entry turns a raw record into the two sides of a Beta posterior.
+# Each rule splits a record into a success side and a failure side. The prior
+# mean comes from the ratings: m is the chance to win a decisive game, and tie
+# is the pairing's tie rate.
 TIE_MODES = {
     "ignore": {
         "formula": "W / (W + L)",
-        "alpha": lambda w, l, t, k: w + k / 2,
-        "beta": lambda w, l, t, k: l + k / 2,
+        "success": lambda w, l, t: w,
+        "failure": lambda w, l, t: l,
+        "prior": lambda m, tie: m,
         "counts_ties": False,
     },
     "losses": {
         "formula": "W / (W + L + T)",
-        "alpha": lambda w, l, t, k: w + k / 2,
-        "beta": lambda w, l, t, k: l + t + k / 2,
+        "success": lambda w, l, t: w,
+        "failure": lambda w, l, t: l + t,
+        "prior": lambda m, tie: (1 - tie) * m,
         "counts_ties": True,
     },
     "half": {
         "formula": "(W + T/2) / (W + L + T)",
-        "alpha": lambda w, l, t, k: w + t / 2 + k / 2,
-        "beta": lambda w, l, t, k: l + t / 2 + k / 2,
+        "success": lambda w, l, t: w + t / 2,
+        "failure": lambda w, l, t: l + t / 2,
+        "prior": lambda m, tie: (1 - tie) * m + tie / 2,
         "counts_ties": True,
     },
 }
+
+
+def pairs_of(matchups: dict) -> dict:
+    """One entry per pair of different decks, as {(a, b): (wins_a, losses_a, ties)}."""
+    out = {}
+    for (a, b), (w, l, t) in matchups.items():
+        if a == b:
+            continue
+        out[(a, b) if a < b else (b, a)] = (w, l, t) if a < b else (l, w, t)
+    return out
+
+
+def fit_ratings(matchups: dict) -> dict:
+    """Deck strength from every decisive game, as a Bradley-Terry model.
+
+    Deck a beats deck b with chance 1 / (1 + exp(r_b - r_a)). Each deck also
+    plays RATING_WEIGHT pseudo games at 50% against an average deck, so a deck
+    with a handful of games stays near average. Newton steps, one deck at a
+    time, as in the page.
+    """
+    decks = sorted({d for pair in matchups for d in pair})
+    pairs = [(a, b, w, l) for (a, b), (w, l, t) in pairs_of(matchups).items()
+             if w + l > 0]
+    r = dict.fromkeys(decks, 0.0)
+    for _ in range(500):
+        grad = dict.fromkeys(decks, 0.0)
+        hess = dict.fromkeys(decks, 0.0)
+        for a, b, w, l in pairs:
+            p = 1 / (1 + math.exp(r[b] - r[a]))
+            g = w - (w + l) * p
+            h = (w + l) * p * (1 - p)
+            grad[a] += g
+            grad[b] -= g
+            hess[a] += h
+            hess[b] += h
+        step = 0.0
+        for d in decks:
+            p = 1 / (1 + math.exp(-r[d]))
+            s = ((grad[d] + RATING_WEIGHT * (0.5 - p))
+                 / (hess[d] + RATING_WEIGHT * p * (1 - p)))
+            r[d] += s
+            step = max(step, abs(s))
+        if step < 1e-10:
+            break
+    return r
+
+
+def overall_tie_rate(matchups: dict) -> float:
+    """Share of games tied, across every pair of different decks."""
+    games = ties = 0
+    for w, l, t in pairs_of(matchups).values():
+        games += w + l + t
+        ties += t
+    return ties / games if games else 0.0
+
+
+class Model:
+    """The ratings, the tie rates and Other's pool, as the page holds them."""
+
+    def __init__(self, matchups: dict, listed: set = None):
+        self.ratings = fit_ratings(matchups)
+        self.tie_rate = overall_tie_rate(matchups)
+        self.means = {}
+        self.matchups = matchups
+        self.pooled = listed is not None and OTHER in listed
+        if self.pooled:
+            self.matchups, self.means = pool_other(matchups, listed,
+                                                   self.ratings)
+
+    def prior_mean(self, deck: str, opponent: str) -> float:
+        """The ratings' chance that deck wins a decisive game."""
+        if deck == opponent:
+            return 0.5
+        if self.pooled and OTHER in (deck, opponent):
+            # A deck with no games against the pool has no prior to pool.
+            return self.means.get((deck, opponent), 0.5)
+        ra = self.ratings.get(deck, 0.0)
+        rb = self.ratings.get(opponent, 0.0)
+        return 1 / (1 + math.exp(rb - ra))
+
+    def pair_tie_rate(self, deck: str, opponent: str) -> float:
+        """The pairing's tie rate, steadied by TIE_WEIGHT games at the overall rate."""
+        w, l, t = self.matchups.get((deck, opponent), (0, 0, 0))
+        return (t + TIE_WEIGHT * self.tie_rate) / (w + l + t + TIE_WEIGHT)
 
 
 def load_matchups(path: str) -> dict:
@@ -146,7 +239,7 @@ def load_shares(path: str) -> dict:
     return shares
 
 
-def win_rate(matchups: dict, deck: str, opponent: str, k: float,
+def win_rate(model: Model, deck: str, opponent: str, k: float,
              mode: str = "ignore", overrides: dict = None) -> tuple:
     """Regressed win rate, its variance, and the games the tie rule counts.
 
@@ -154,7 +247,7 @@ def win_rate(matchups: dict, deck: str, opponent: str, k: float,
     comes from the games behind the pair, because asserting a number says
     nothing about how much anyone knows.
     """
-    wins, losses, ties = matchups.get((deck, opponent), (0, 0, 0))
+    wins, losses, ties = model.matchups.get((deck, opponent), (0, 0, 0))
     rule = TIE_MODES[mode]
 
     # A mirror is exactly 50% by symmetry, and carries no uncertainty about it.
@@ -162,8 +255,10 @@ def win_rate(matchups: dict, deck: str, opponent: str, k: float,
         n = wins + losses + (ties if rule["counts_ties"] else 0)
         return 50.0, 0.0, n
 
-    alpha = rule["alpha"](wins, losses, ties, k)
-    beta = rule["beta"](wins, losses, ties, k)
+    mean = rule["prior"](model.prior_mean(deck, opponent),
+                         model.pair_tie_rate(deck, opponent))
+    alpha = rule["success"](wins, losses, ties) + k * mean
+    beta = rule["failure"](wins, losses, ties) + k * (1 - mean)
     total = alpha + beta
 
     n = wins + losses + (ties if rule["counts_ties"] else 0)
@@ -173,13 +268,13 @@ def win_rate(matchups: dict, deck: str, opponent: str, k: float,
     variance = ((alpha * beta) / (total * total * (total + 1))
                 if total > 0 else 1 / 12)
 
-    wr = (alpha / total) * 100 if total > 0 else 50.0
+    wr = (alpha / total) * 100 if total > 0 else mean * 100
     if overrides:
         wr = overrides.get((deck, opponent), wr)
     return wr, variance, n
 
 
-def pool_other(matchups: dict, listed: set) -> dict:
+def pool_other(matchups: dict, listed: set, ratings: dict) -> tuple:
     """Give "other" the pooled record of every deck the caller did not list.
 
     Other stands for the rest of the field, so each deck's record against it
@@ -187,18 +282,32 @@ def pool_other(matchups: dict, listed: set) -> dict:
     bucket. The bucket alone holds a few rogue lists that lose most of their
     games, and that record would lift every listed deck above 50%. With every
     deck listed, the pool is the bucket alone.
+
+    Other's prior is the ratings' mean over the same pool, weighted by
+    decisive games, like its record. Returns the new matchups and the priors.
     """
     decks = {d for pair in matchups for d in pair}
     rest = {d for d in decks if d not in listed} | {OTHER}
     out = dict(matchups)
+    means = {}
     for deck in decks - {OTHER}:
         w = l = t = 0
+        weighted = games = 0.0
         for opponent in rest - {deck}:
             mw, ml, mt = matchups.get((deck, opponent), (0, 0, 0))
             w, l, t = w + mw, l + ml, t + mt
+            if mw + ml:
+                p = 1 / (1 + math.exp(ratings.get(opponent, 0.0)
+                                      - ratings.get(deck, 0.0)))
+                weighted += (mw + ml) * p
+                games += mw + ml
         out[(deck, OTHER)] = (w, l, t)
         out[(OTHER, deck)] = (l, w, t)
-    return out
+        m = weighted / games if games else 0.5
+        means[(deck, OTHER)] = m
+        means[(OTHER, deck)] = 1 - m
+    return out, means
+
 
 
 def expected_win_rates(matchups: dict, shares: dict, k: float,
@@ -209,8 +318,7 @@ def expected_win_rates(matchups: dict, shares: dict, k: float,
     total = sum(shares.values())
     if total <= 0:
         sys.exit("Total meta share is zero -- nothing to weight against.")
-    if OTHER in shares:
-        matchups = pool_other(matchups, set(shares))
+    model = Model(matchups, set(shares))
 
     results = []
     for deck in shares:
@@ -224,7 +332,7 @@ def expected_win_rates(matchups: dict, shares: dict, k: float,
         games = 0
         thin = 0
         for opponent, share in opponents.items():
-            wr, var, n = win_rate(matchups, deck, opponent, k, mode, overrides)
+            wr, var, n = win_rate(model, deck, opponent, k, mode, overrides)
             w = share / weight
             expected += w * wr
             # Variance of a weighted mean of independent matchups. The shares

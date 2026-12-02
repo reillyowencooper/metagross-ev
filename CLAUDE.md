@@ -51,7 +51,7 @@ filter, change it in the private repository.
 ## Usage sources
 
 "Observed usage" comes from one of two sources, chosen in step 1. Trainer Hill
-gives each deck's share of matches in the date window. The last N majors give
+gives each deck's share of players in the date window. The last N majors give
 each deck's share of players, pooled across the events, as the Limitless
 Metagame page does. `usageOf()` is the single place that knows the source. The
 presets, the prefill, "Reset to observed" and the picker all go through it.
@@ -98,13 +98,40 @@ it as `usage=N`. Matchups always come from Trainer Hill.
 
 ## The math
 
-Both `app.js` and `expected_win_rates.py` regress each matchup toward 50%:
+Both `app.js` and `expected_win_rates.py` regress each matchup toward the
+ratings' prediction:
 
 ```
-(wins + k/2) / (wins + losses + k)
+(success + k*mean) / (success + failure + k)
 ```
 
-The default is `k = 20`. A pair with no games lands on exactly 50%.
+The tie rule sets `success`, `failure` and `mean`. `m` is the chance to win a
+decisive game, from the ratings, and `tie` is the pairing's tie rate:
+
+| Rule | success | failure | mean |
+|---|---|---|---|
+| ignore | W | L | m |
+| losses | W | L + T | (1 - tie) * m |
+| half | W + T/2 | L + T/2 | (1 - tie) * m + tie/2 |
+
+The default is `k = 20`. A pair with no games lands on its prior mean.
+
+**Ratings.** A Bradley-Terry fit to every decisive game: deck a beats deck b
+with chance `1 / (1 + exp(r_b - r_a))`. Each deck also plays `RATING_WEIGHT`
+(40) pseudo games at 50% against an average deck. Both implementations fit with
+the same Newton steps, so they agree to about 1e-14. The weight of 40 scored best
+on held-out games from random half splits, and it beat a flat 50% prior at every
+weight tried. A flat prior shrank each deck's real edge by about 44%, and it
+hurt most the decks with many thin matchups.
+
+- A hand-entered deck has no rating, so its prior is 50%.
+- Other's prior is the mean of the ratings' predictions over the decks it
+  pools, weighted by decisive games, as its record is. A deck with no games
+  against the pool gets 50%.
+
+**Tie rate per pairing.** `(T + TIE_WEIGHT * overall) / (W + L + T + TIE_WEIGHT)`,
+with `TIE_WEIGHT` = 50. Deck tie rates run from about 5% to 14%, and mirrors tie
+less often than other pairs. A hand-entered deck ties at the overall rate.
 
 The expected win rate is the share-weighted mean of the matchups, divided by the
 total share.
@@ -138,9 +165,11 @@ matched to four decimal places at the last check.
 
 Step 4 shows the deck mix at your table for a given record. Swiss pairs by
 points: a win is 3, a tie is 1. The model starts the field at its shares and
-runs one round at a time. Each point group plays its own mix, and each deck
-wins against that mix at its regressed win rate. The tie rate is fixed at the
-snapshot's overall share of tied games. Mirrors always count in this model.
+runs one round at a time. Each point group plays its own mix. Each game ends in
+a tie at the pairing's own tie rate. Otherwise the regressed win rate that
+leaves ties out decides it, whatever tie rule the ranking uses. A rule that
+counts ties would count them twice, and wins would stop balancing losses.
+Mirrors always count in this model.
 
 A toggle picks the source, stored in the hash as `facesrc`:
 

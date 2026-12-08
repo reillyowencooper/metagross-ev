@@ -1381,6 +1381,7 @@ function downloadCsv(results) {
     a.href = URL.createObjectURL(blob);
     a.download = `expected-win-rates-${state.data.filter.end_date}.csv`;
     a.click();
+    if (typeof gtag === 'function') gtag('event', 'export_csv', { deck_count: results.length });
     URL.revokeObjectURL(a.href);
 }
 
@@ -1416,6 +1417,30 @@ function syncHash() {
         if (rates.length) parts.push(`crates=${rates.map(([k2, v]) => `${k2}:${v}`).join(',')}`);
     }
     history.replaceState(null, '', `${location.pathname}#${parts.join('&')}`);
+    reportSetup();
+}
+
+/* Tell Google Analytics which setups people run. The wait sends one event per
+   settled setup, not one per keystroke or slider step. GA caps a parameter at
+   100 characters, so a long deck list is cut short. The hand-entered deck's
+   name is free text and stays out. */
+let reportTimer = 0;
+function reportSetup() {
+    clearTimeout(reportTimer);
+    reportTimer = setTimeout(() => {
+        if (typeof gtag !== 'function') return;
+        const decks = state.selected.filter((s) => s !== CUSTOM);
+        gtag('event', 'set_meta', {
+            deck_count: decks.length,
+            decks: decks.join(',').slice(0, 100),
+            usage_source: state.usageEvents ? `majors_${state.usageEvents}` : 'trainer_hill',
+            tie_rule: state.tieMode,
+            k: state.k,
+            overrides: state.overrides.size,
+            custom_deck: state.custom ? 'yes' : 'no',
+            face_source: state.faceSource,
+        });
+    }, 5000);
 }
 
 function restoreFromHash() {
